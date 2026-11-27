@@ -1,5 +1,6 @@
 """Command-line entry point. JSON reports on stdout, diagnostics on stderr."""
 import argparse
+import json
 import os
 import re
 import sqlite3
@@ -73,6 +74,24 @@ def parser() -> argparse.ArgumentParser:
     watch.add_argument("--max-window-seconds", type=positive, default=3600,
                        help="maximum new seconds per watch pass when catching up")
     watch.add_argument("--once", action="store_true")
+    for name in ("route", "ask"):
+        command = commands.add_parser(name, help="route a Russian request" if name == "route" else "execute a read-only request")
+        command.add_argument("text", help="request in quotes")
+        command.add_argument("--now", help="timezone-aware reference time for reproducible relative windows")
+        command.add_argument("--output", help="JSON file; stdout by default")
+        command.add_argument("--semantic", action="store_true", help="suggest a matching intent using local Qwen after a rule miss")
+        command.add_argument("--embedding-catalog", type=Path, help="Markdown phrases for semantic intent matching")
+        if name == "ask":
+            command.add_argument("--env-file", default=".env")
+            command.add_argument("--state", default=".local/state.sqlite3")
+    commands.add_parser("embedding-setup", help="download the pinned Qwen embedding model into the local cache")
+    evaluate = commands.add_parser("embedding-eval", help="score the separate Markdown evaluation set locally")
+    evaluate.add_argument("--embedding-catalog", type=Path)
+    evaluate.add_argument("--split", choices=(
+        "evaluation", "challenge", "contrast", "engineering-dev", "engineering-review", "engineering-audit",
+    ),
+                          default="evaluation")
+    evaluate.add_argument("--output", help="JSON file; stdout by default")
     return result
 
 
@@ -192,6 +211,21 @@ def _watch(monitor, args):
 def main(argv=None) -> int:
     args = parser().parse_args(argv)
     try:
+        if args.command == "embedding-setup":
+            from .embeddings import download_model
+            print(download_model())
+            return 0
+        if args.command == "embedding-eval":
+            from .embeddings import CATALOG, evaluate_catalog
+            result = evaluate_catalog(args.embedding_catalog or CATALOG, args.split)
+            payload = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
+            if args.output:
+                _write_report(Path(args.output), payload)
+            else:
+                print(payload, end="", flush=True)
+            return 0
+        if args.command in {"route", "ask"}:
+            return _request_command(args)
         if args.output and args.state != ":memory:" and Path(args.state).resolve() == Path(args.output).resolve():
             raise ValueError("report output must differ from the SQLite state path")
         load_env(args.env_file)
@@ -231,3 +265,31 @@ def main(argv=None) -> int:
         # Connector errors must already be sanitized; never display config repr.
         print(f"error: {exc}", file=sys.stderr)
         return 1
+
+
+def _request_command(args) -> int:
+    from .requests import route
+    reference = datetime.fromisoformat(args.now.replace("Z", "+00:00")) if args.now else None
+    rank_intent = None
+    if args.semantic:
+        from .embeddings import CATALOG, SemanticRouter
+        rank_intent = SemanticRouter(args.embedding_catalog or CATALOG)
+    plan = route(args.text, now=reference, rank_intent=rank_intent)
+    value = plan
+    if args.command == "ask":
+        from .query import QueryResult, QueryService
+        if plan.status != "ready":
+            value = QueryResult(generated_at=datetime.now(timezone.utc), plan=plan, status=plan.status)
+        else:
+            if args.output and args.state != ":memory:" and Path(args.state).resolve() == Path(args.output).resolve():
+                raise ValueError("report output must differ from the SQLite state path")
+            load_env(args.env_file)
+            from .source import OpenSearchSource
+            with StateStore(args.state) as store:
+                value = QueryService(OpenSearchSource(source_config()), store).execute(plan)
+    payload = value.model_dump_json(indent=2) + "\n"
+    if args.output:
+        _write_report(Path(args.output), payload)
+    else:
+        print(payload, end="", flush=True)
+    return 0 if value.status in {"ready", "completed"} else 2
